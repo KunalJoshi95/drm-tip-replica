@@ -3,6 +3,7 @@
  * Copyright © 2023 Intel Corporation
  */
 
+#include <linux/debugfs.h>
 #include <linux/export.h>
 #include <linux/ref_tracker.h>
 #include <linux/types.h>
@@ -150,7 +151,20 @@ struct drm_dp_tunnel {
 	bool has_io_error:1;
 	bool destroyed:1;
 	bool pr_optimization_support:1;
+
+#ifdef CONFIG_DEBUG_FS
+	struct list_head debugfs_dirs;
+	int bw_limit;
+#endif
 };
+
+#ifdef CONFIG_DEBUG_FS
+struct drm_dp_tunnel_debugfs_dir {
+	struct list_head link;
+	struct dentry *parent;
+	struct dentry *dentry;
+};
+#endif
 
 struct drm_dp_tunnel_group_state;
 
@@ -192,6 +206,28 @@ struct drm_dp_tunnel_mgr {
 	int group_count;
 	struct drm_dp_tunnel_group *groups;
 	wait_queue_head_t bw_req_queue;
+
+#ifdef CONFIG_DEBUG_FS
+	/*
+	 * Serializes per-tunnel debugfs_dirs list mutations and the
+	 * debugfs writers (bw_alloc_enable, bw_limit). The lock is
+	 * also taken when flipping tunnel->destroyed in
+	 * drm_dp_tunnel_destroy() so debugfs writers and
+	 * drm_dp_tunnel_debugfs_add() can observe the teardown and
+	 * bail out.
+	 *
+	 * Note: the bw_alloc_enable writer holds this lock across
+	 * drm_dp_tunnel_{enable,disable}_bw_alloc(), which issue
+	 * AUX/DPCD transactions. No driver-side path takes this lock,
+	 * so there is no nesting against AUX-internal locks; however
+	 * callers must not acquire this lock from any context that
+	 * already holds an AUX or DPCD lock.
+	 *
+	 * It does NOT synchronize against driver-side modeset paths;
+	 * the debug knobs are intended for test / validation use only.
+	 */
+	struct mutex debugfs_lock;
+#endif
 
 #ifdef CONFIG_DRM_DISPLAY_DP_TUNNEL_STATE_DEBUG
 	struct ref_tracker_dir ref_tracker;
@@ -482,6 +518,9 @@ create_tunnel(struct drm_dp_tunnel_mgr *mgr,
 		return NULL;
 
 	INIT_LIST_HEAD(&tunnel->node);
+#ifdef CONFIG_DEBUG_FS
+	INIT_LIST_HEAD(&tunnel->debugfs_dirs);
+#endif
 
 	kref_init(&tunnel->kref);
 
@@ -820,7 +859,36 @@ int drm_dp_tunnel_destroy(struct drm_dp_tunnel *tunnel)
 
 	tun_dbg(tunnel, "destroying\n");
 
+#ifdef CONFIG_DEBUG_FS
+	{
+		struct drm_dp_tunnel_debugfs_dir *d, *tmp;
+		LIST_HEAD(debugfs_dirs);
+
+		/*
+		 * Mark the tunnel destroyed and detach the tracked
+		 * debugfs entries under debugfs_lock so concurrent
+		 * drm_dp_tunnel_debugfs_add() / writer paths observe
+		 * teardown and bail out before touching this tunnel.
+		 * Do the actual debugfs removal after dropping
+		 * debugfs_lock: removal may synchronize against active
+		 * debugfs file operations, and those writers also take
+		 * debugfs_lock.
+		 */
+		mutex_lock(&tunnel->group->mgr->debugfs_lock);
+		tunnel->destroyed = true;
+		list_splice_init(&tunnel->debugfs_dirs, &debugfs_dirs);
+		mutex_unlock(&tunnel->group->mgr->debugfs_lock);
+
+		list_for_each_entry_safe(d, tmp, &debugfs_dirs, link) {
+			debugfs_remove_recursive(d->dentry);
+			list_del(&d->link);
+			kfree(d);
+		}
+	}
+#else
 	tunnel->destroyed = true;
+#endif
+
 	destroy_tunnel(tunnel);
 
 	return 0;
@@ -979,6 +1047,22 @@ int drm_dp_tunnel_enable_bw_alloc(struct drm_dp_tunnel *tunnel)
 
 		goto out;
 	}
+
+	/*
+	 * Sync the SW allocated_bw to whatever the HW reports right after
+	 * enabling BWA mode. The TBT CM may settle to a different
+	 * allocation than the SW state held before BWA was disabled (e.g.
+	 * after a disable/enable toggle while streams are active, or after
+	 * suspend/resume). Without this sync, the next
+	 * drm_dp_tunnel_update_state() call - which does NOT pass
+	 * ALLOW_ALLOCATED_BW_CHANGE - would observe the SW/HW mismatch in
+	 * tunnel_info_changes_are_valid() and return -EINVAL, triggering
+	 * an unnecessary tunnel teardown/re-detect.
+	 */
+	tunnel->allocated_bw = tunnel_reg(&regs, DP_ALLOCATED_BW) *
+			       tunnel->bw_granularity;
+	if (!tunnel->allocated_bw)
+		tunnel->allocated_bw = -1;
 
 	if (!tunnel->max_dprx_rate)
 		update_dprx_caps(tunnel, &regs);
@@ -1378,10 +1462,26 @@ EXPORT_SYMBOL(drm_dp_tunnel_max_dprx_lane_count);
  * Returns the @tunnel group's estimated total available bandwidth in kB/s
  * units, or -1 if the available BW isn't valid (the BW allocation mode is
  * not enabled or the tunnel's state hasn't been updated).
+ *
+ * If a debug BW cap has been set via the "dp_tunnel/bw_limit" debugfs
+ * file, the returned value is min(group->available_bw, bw_limit). The
+ * cap defaults to 0 (no cap) and is only available when CONFIG_DEBUG_FS
+ * is enabled.
  */
 int drm_dp_tunnel_available_bw(const struct drm_dp_tunnel *tunnel)
 {
-	return tunnel->group->available_bw;
+	int bw = tunnel->group->available_bw;
+
+#ifdef CONFIG_DEBUG_FS
+	{
+		int limit = READ_ONCE(tunnel->bw_limit);
+
+		if (bw > 0 && limit > 0)
+			bw = min(bw, limit);
+	}
+#endif
+
+	return bw;
 }
 EXPORT_SYMBOL(drm_dp_tunnel_available_bw);
 
@@ -1897,6 +1997,299 @@ int drm_dp_tunnel_atomic_check_stream_bws(struct drm_atomic_commit *state,
 }
 EXPORT_SYMBOL(drm_dp_tunnel_atomic_check_stream_bws);
 
+#ifdef CONFIG_DEBUG_FS
+
+static const char *dp_link_rate_name(int rate)
+{
+	switch (rate) {
+	case 162000:	return "RBR";
+	case 270000:	return "HBR";
+	case 540000:	return "HBR2";
+	case 810000:	return "HBR3";
+	case 1000000:	return "UHBR10";
+	case 1350000:	return "UHBR13.5";
+	case 2000000:	return "UHBR20";
+	default:	return "unknown";
+	}
+}
+
+static int tunnel_info_show(struct seq_file *m, void *data)
+{
+	struct drm_dp_tunnel *tunnel = m->private;
+	bool bwa_enabled = drm_dp_tunnel_bw_alloc_is_enabled(tunnel);
+	int allocated_bw = drm_dp_tunnel_get_allocated_bw(tunnel);
+	int max_rate = tunnel->max_dprx_rate;
+
+	seq_printf(m, "Tunnel: DPTUN %s\n", drm_dp_tunnel_name(tunnel));
+	seq_printf(m, "  BW alloc mode:     %s\n",
+		   bwa_enabled ? "enabled" : "disabled");
+
+	/*
+	 * Print BW values in kB/s only so userspace parsers can use a
+	 * single format. Estimated/Allocated/granularity are only
+	 * meaningful while BWA is enabled; when disabled, surface 'n/a'
+	 * rather than the raw -1 sentinel returned by
+	 * drm_dp_tunnel_get_allocated_bw().
+	 */
+	if (bwa_enabled) {
+		seq_printf(m, "  Estimated BW:      %d kB/s\n",
+			   tunnel->estimated_bw);
+		seq_printf(m, "  Allocated BW:      %d kB/s\n", allocated_bw);
+		seq_printf(m, "  BW granularity:    %d kB/s\n",
+			   tunnel->bw_granularity);
+	} else {
+		seq_puts(m, "  Estimated BW:      n/a\n");
+		seq_puts(m, "  Allocated BW:      n/a\n");
+		seq_puts(m, "  BW granularity:    n/a\n");
+	}
+
+	/*
+	 * The DPRX caps are only valid once BWA has been enabled at
+	 * least once. Surface 'n/a' before that to avoid a bogus
+	 * '0 (unknown)'.
+	 */
+	if (max_rate > 0)
+		seq_printf(m, "  DPRX max rate:     %d (%s)\n",
+			   max_rate, dp_link_rate_name(max_rate));
+	else
+		seq_puts(m, "  DPRX max rate:     n/a\n");
+	seq_printf(m, "  DPRX max lanes:    %d\n",
+		   tunnel->max_dprx_lane_count);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tunnel_info);
+
+static int tunnel_bw_alloc_enable_show(struct seq_file *m, void *data)
+{
+	struct drm_dp_tunnel *tunnel = m->private;
+
+	/*
+	 * Print 0/1 so the file is round-trippable through
+	 * kstrtobool_from_user(): cat foo > saved && cat saved > foo.
+	 * The human-readable state is also available in 'info'.
+	 */
+	seq_printf(m, "%d\n", drm_dp_tunnel_bw_alloc_is_enabled(tunnel));
+
+	return 0;
+}
+
+static ssize_t tunnel_bw_alloc_enable_write(struct file *file,
+					    const char __user *ubuf,
+					    size_t len, loff_t *offp)
+{
+	struct seq_file *m = file->private_data;
+	struct drm_dp_tunnel *tunnel = m->private;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, len, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&tunnel->group->mgr->debugfs_lock);
+
+	if (tunnel->destroyed) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	if (enable == drm_dp_tunnel_bw_alloc_is_enabled(tunnel))
+		ret = 0;
+	else if (enable)
+		ret = drm_dp_tunnel_enable_bw_alloc(tunnel);
+	else
+		ret = drm_dp_tunnel_disable_bw_alloc(tunnel);
+
+unlock:
+	mutex_unlock(&tunnel->group->mgr->debugfs_lock);
+
+	return ret < 0 ? ret : len;
+}
+
+static int tunnel_bw_alloc_enable_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, tunnel_bw_alloc_enable_show, inode->i_private);
+}
+
+static const struct file_operations tunnel_bw_alloc_enable_fops = {
+	.owner		= THIS_MODULE,
+	.open		= tunnel_bw_alloc_enable_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+	.write		= tunnel_bw_alloc_enable_write,
+};
+
+static int tunnel_bw_limit_show(struct seq_file *m, void *data)
+{
+	struct drm_dp_tunnel *tunnel = m->private;
+
+	seq_printf(m, "%d\n", READ_ONCE(tunnel->bw_limit));
+
+	return 0;
+}
+
+static ssize_t tunnel_bw_limit_write(struct file *file,
+				     const char __user *ubuf,
+				     size_t len, loff_t *offp)
+{
+	struct seq_file *m = file->private_data;
+	struct drm_dp_tunnel *tunnel = m->private;
+	int limit;
+	int ret;
+
+	ret = kstrtoint_from_user(ubuf, len, 0, &limit);
+	if (ret)
+		return ret;
+
+	if (limit < 0)
+		return -EINVAL;
+
+	mutex_lock(&tunnel->group->mgr->debugfs_lock);
+
+	if (tunnel->destroyed) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+
+	WRITE_ONCE(tunnel->bw_limit, limit);
+	ret = 0;
+
+unlock:
+	mutex_unlock(&tunnel->group->mgr->debugfs_lock);
+
+	return ret < 0 ? ret : len;
+}
+
+static int tunnel_bw_limit_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, tunnel_bw_limit_show, inode->i_private);
+}
+
+static const struct file_operations tunnel_bw_limit_fops = {
+	.owner		= THIS_MODULE,
+	.open		= tunnel_bw_limit_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+	.write		= tunnel_bw_limit_write,
+};
+
+/**
+ * drm_dp_tunnel_debugfs_add - Add DP tunnel debugfs entries
+ * @tunnel: Tunnel object the entries are registered for
+ * @root: Parent debugfs directory under which the tunnel debugfs
+ *        subdir is created. Typically a connector's debugfs root.
+ *
+ * Create a "dp_tunnel" subdirectory under @root and populate it
+ * with the DP tunnel debugfs files. The subdirectory is owned by
+ * @tunnel; it is removed when @tunnel is destroyed via
+ * drm_dp_tunnel_destroy() or when the caller explicitly drops it
+ * via drm_dp_tunnel_debugfs_remove().
+ *
+ * May be called multiple times with different @root values - for
+ * example to expose the same tunnel's files under every DP
+ * connector that shares the tunnel (primary + MST children).
+ * Passing the same @root twice is a no-op.
+ *
+ * If @root may be removed before @tunnel is destroyed (for
+ * instance, an MST child connector being unregistered), the
+ * matching teardown path must call drm_dp_tunnel_debugfs_remove()
+ * so the tunnel does not retain a stale dentry pointer.
+ */
+void drm_dp_tunnel_debugfs_add(struct drm_dp_tunnel *tunnel, struct dentry *root)
+{
+	struct drm_dp_tunnel_debugfs_dir *d;
+	struct dentry *dir;
+
+	if (!tunnel || !root)
+		return;
+
+	mutex_lock(&tunnel->group->mgr->debugfs_lock);
+
+	/*
+	 * Bail out if the tunnel is being torn down: drm_dp_tunnel_destroy()
+	 * has already drained debugfs_dirs and will not run again, so any
+	 * entry added here would be leaked.
+	 */
+	if (tunnel->destroyed)
+		goto unlock;
+
+	list_for_each_entry(d, &tunnel->debugfs_dirs, link) {
+		if (d->parent == root)
+			goto unlock;
+	}
+
+	d = kzalloc(sizeof(*d), GFP_KERNEL);
+	if (!d)
+		goto unlock;
+
+	dir = debugfs_create_dir("dp_tunnel", root);
+	if (IS_ERR(dir)) {
+		kfree(d);
+		goto unlock;
+	}
+
+	d->parent = root;
+	d->dentry = dir;
+	list_add(&d->link, &tunnel->debugfs_dirs);
+
+	debugfs_create_file("info", 0444, dir, tunnel, &tunnel_info_fops);
+	debugfs_create_file("bw_alloc_enable", 0644, dir, tunnel,
+			    &tunnel_bw_alloc_enable_fops);
+	debugfs_create_file("bw_limit", 0644, dir, tunnel,
+			    &tunnel_bw_limit_fops);
+
+unlock:
+	mutex_unlock(&tunnel->group->mgr->debugfs_lock);
+}
+EXPORT_SYMBOL(drm_dp_tunnel_debugfs_add);
+
+/**
+ * drm_dp_tunnel_debugfs_remove - Drop DP tunnel debugfs entries for a parent
+ * @tunnel: Tunnel object the entries were registered for
+ * @root: Parent debugfs directory previously passed to
+ *        drm_dp_tunnel_debugfs_add()
+ *
+ * Remove the "dp_tunnel" subdirectory previously created under
+ * @root for @tunnel and drop it from the tunnel's tracked list.
+ * Must be called when @root is about to be torn down while
+ * @tunnel may still be alive (e.g. an MST child connector being
+ * unregistered) so the tunnel does not retain a stale dentry
+ * pointer.
+ *
+ * Calling with a @root that was never registered (or that has
+ * already been removed) is a no-op.
+ */
+void drm_dp_tunnel_debugfs_remove(struct drm_dp_tunnel *tunnel, struct dentry *root)
+{
+	struct drm_dp_tunnel_debugfs_dir *d, *found = NULL;
+
+	if (!tunnel || !root)
+		return;
+
+	mutex_lock(&tunnel->group->mgr->debugfs_lock);
+
+	list_for_each_entry(d, &tunnel->debugfs_dirs, link) {
+		if (d->parent == root) {
+			found = d;
+			list_del(&d->link);
+			break;
+		}
+	}
+
+	mutex_unlock(&tunnel->group->mgr->debugfs_lock);
+
+	if (found) {
+		debugfs_remove_recursive(found->dentry);
+		kfree(found);
+	}
+}
+EXPORT_SYMBOL(drm_dp_tunnel_debugfs_remove);
+
+#endif /* CONFIG_DEBUG_FS */
+
 static void destroy_mgr(struct drm_dp_tunnel_mgr *mgr)
 {
 	int i;
@@ -1908,6 +2301,10 @@ static void destroy_mgr(struct drm_dp_tunnel_mgr *mgr)
 
 #ifdef CONFIG_DRM_DISPLAY_DP_TUNNEL_STATE_DEBUG
 	ref_tracker_dir_exit(&mgr->ref_tracker);
+#endif
+
+#ifdef CONFIG_DEBUG_FS
+	mutex_destroy(&mgr->debugfs_lock);
 #endif
 
 	kfree(mgr->groups);
@@ -1936,6 +2333,9 @@ drm_dp_tunnel_mgr_create(struct drm_device *dev, int max_group_count)
 
 	mgr->dev = dev;
 	init_waitqueue_head(&mgr->bw_req_queue);
+#ifdef CONFIG_DEBUG_FS
+	mutex_init(&mgr->debugfs_lock);
+#endif
 
 	mgr->groups = kzalloc_objs(*mgr->groups, max_group_count);
 	if (!mgr->groups) {
